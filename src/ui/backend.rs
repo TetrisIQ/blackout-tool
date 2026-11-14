@@ -341,6 +341,37 @@ pub fn spell_action(cfg: &Config, args: &[String]) -> Result<String, String> {
     }
 }
 
+/// `kit self-update check --json`: this version, the channel and the newer release, if any.
+/// Needs the network (a failure is reported, not hidden).
+pub fn update_report(cfg: &Config) -> Result<crate::selfupdate::Report, String> {
+    let out = cfg
+        .command(false)
+        .args(["self-update", "check", "--json"])
+        .output()
+        .map_err(|e| format!("Could not run kit: {e}"))?;
+    if !out.status.success() {
+        return Err(first_error_line(&out.stderr));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected answer from kit: {e}"))
+}
+
+/// Runs one `kit self-update <args>` (`install` downloads and replaces the programs; `channel
+/// beta|stable` saves the setting) and returns what it printed, or its error message.
+pub fn update_action(cfg: &Config, args: &[String]) -> Result<String, String> {
+    let offline = args.first().map(String::as_str) == Some("channel");
+    let out = cfg
+        .command(offline)
+        .arg("self-update")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Could not run kit: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(first_error_line(&out.stderr))
+    }
+}
+
 fn first_error_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()

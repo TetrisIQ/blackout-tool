@@ -31,7 +31,7 @@ const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 #[derive(Debug, Parser)]
 #[command(
     name = "kit",
-    version,
+    version = crate::selfupdate::VERSION,
     about = "Emergency offline kit: pick, size and install offline content"
 )]
 pub struct Cli {
@@ -99,6 +99,8 @@ pub enum Command {
     Maps(MapsArgs),
     /// "Did you mean ...?" for the search: an optional word index per ZIM, in levels of effort
     Spell(crate::cli_spell::SpellArgs),
+    /// Program updates: look for a newer kit on GitHub, install it, pick stable or beta releases
+    SelfUpdate(crate::cli_update::SelfUpdateArgs),
     /// Local HTTPS for kit.local and the services (CA, Caddy, hosts); every step is reversible
     Net(crate::cli_net::NetArgs),
 }
@@ -432,6 +434,9 @@ pub fn run_with(cli: &Cli, out: &mut dyn Write, env: &Env) -> Result<Outcome> {
     if let Command::Spell(args) = &cli.command {
         return crate::cli_spell::spell_cmd(args, env, out);
     }
+    if let Command::SelfUpdate(args) = &cli.command {
+        return crate::cli_update::self_update_cmd(args, env, cli.offline, out);
+    }
     let catalog = crate::cli_catalog::load_catalog(cli.catalog.as_deref(), env, cli.offline)?;
     match &cli.command {
         Command::List { category, json } => list(&catalog, category.as_deref(), *json, out)?,
@@ -448,7 +453,9 @@ pub fn run_with(cli: &Cli, out: &mut dyn Write, env: &Env) -> Result<Outcome> {
         Command::DataDir(args) => return data_dir_cmd(args, env, out),
         Command::Net(args) => return crate::cli_net::net_cmd(args, &catalog, env, out),
         Command::Maps(args) => return maps_cmd(args, env, out),
-        Command::Catalog(_) | Command::Spell(_) => unreachable!("handled before the catalog is loaded"),
+        Command::Catalog(_) | Command::Spell(_) | Command::SelfUpdate(_) => {
+            unreachable!("handled before the catalog is loaded")
+        }
     }
     Ok(Outcome::Ok)
 }
