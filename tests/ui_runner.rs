@@ -426,3 +426,40 @@ esac"#,
         lines[2]
     );
 }
+
+#[test]
+fn program_update_calls_kit_self_update_and_reads_its_json() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let json = r#"{"current":"0.1.0","channel":"beta","update":{"version":"0.2.0-beta.1","tag":"v0.2.0-beta.1",
+        "prerelease":true,"notes":"n","url":"https://example.invalid/r","size":5,"asset_url":"a","sha256_url":"b"}}"#;
+    let cfg = fake_kit(
+        tmp.path(),
+        &format!(
+            "case \"$*\" in\n  *'self-update check --json'*) cat <<'EOF'\n{json}\nEOF\n;;\n  \
+             *'self-update install'*) echo 'installing'; echo 'updated to 0.2.0-beta.1; restart kit-gui to use it';;\n  \
+             *'self-update channel stable'*) echo 'channel: stable';;\n  *) exit 3;;\nesac"
+        ),
+    );
+    let report = emergency_kit::ui::backend::update_report(&cfg).unwrap();
+    assert_eq!(report.update.unwrap().version, "0.2.0-beta.1");
+    assert_eq!(report.channel, emergency_kit::selfupdate::Channel::Beta);
+
+    let out = emergency_kit::ui::backend::update_action(&cfg, &["install".into()]).unwrap();
+    assert!(out.ends_with("restart kit-gui to use it"), "{out}");
+    emergency_kit::ui::backend::update_action(&cfg, &["channel".into(), "stable".into()]).unwrap();
+
+    let log = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    // The check and the install need the network; changing the channel does not.
+    let line = |needle: &str| log.lines().find(|l| l.contains(needle)).unwrap().to_string();
+    assert!(!line("self-update check").contains("--offline"));
+    assert!(!line("self-update install").contains("--offline"));
+    assert!(line("self-update channel").contains("--offline"));
+
+    let failing = fake_kit(
+        tmp.path(),
+        "echo 'error: cannot ask GitHub for releases: down' >&2; exit 1",
+    );
+    let e = emergency_kit::ui::backend::update_report(&failing).unwrap_err();
+    assert!(e.contains("cannot ask GitHub"), "{e}");
+}

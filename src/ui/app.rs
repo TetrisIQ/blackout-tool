@@ -18,6 +18,8 @@ use super::theme::{
 };
 
 const SIDEBAR: f32 = 232.0;
+/// The version of this window (the same as the `kit` next to it, after an update).
+const VERSION_NOW: &str = crate::selfupdate::VERSION;
 /// Width of the language button, the filter box and their gaps in the Library toolbar.
 const RIGHT_TOOLS: f32 = 420.0;
 
@@ -46,6 +48,15 @@ enum Msg {
     SpellRows(Result<Vec<crate::cli_spell::Row>, String>),
     /// A `kit spell` action finished: what it printed, or why it failed.
     SpellDone(Result<String, String>),
+    /// `kit self-update check` finished.
+    /// The first field is the channel epoch the check started in (see `ProgramUpdate::epoch`).
+    UpdateReport(u64, Result<crate::selfupdate::Report, String>),
+    /// `kit self-update install` finished: what it printed (the new version is in the last line), or why it failed.
+    UpdateInstalled(Result<String, String>),
+    /// `kit self-update channel ...` finished.
+    UpdateChannel(Result<String, String>),
+    /// `kit self-update channel` (no argument) finished: the saved channel's name.
+    UpdateChannelRead(Result<String, String>),
 }
 
 struct Wiz {
@@ -81,6 +92,40 @@ enum Act {
     ChangeLocation,
     ArchiveWebsite,
     Catalogs,
+    Settings,
+    CheckProgramUpdate,
+    InstallProgramUpdate,
+    SetBeta(bool),
+    DismissUpdate,
+    RestartApp,
+}
+
+/// How often the window looks for a newer kit while it is open.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// Program updates (kit itself, not packages): what the last check found and what is going on.
+#[derive(Default)]
+struct ProgramUpdate {
+    report: Option<crate::selfupdate::Report>,
+    checking: bool,
+    installing: bool,
+    /// The version that was installed in this session; the window has to be restarted to use it.
+    installed: Option<String>,
+    error: Option<String>,
+    last_check: Option<Instant>,
+    /// The banner was closed for the version in `report`.
+    dismissed: bool,
+    /// The saved channel (what `kit self-update channel` prints); `None` until read.
+    channel: Option<crate::selfupdate::Channel>,
+    /// Bumped whenever the channel is chosen or its saving finishes; a report started in an
+    /// earlier generation belongs to another channel and is dropped.
+    epoch: u64,
+    /// A channel change finished while a check was running: check again when it ends.
+    recheck: bool,
+}
+
+struct SettingsDialog {
+    note: Option<(bool, String)>,
 }
 
 pub struct App {
@@ -104,6 +149,12 @@ pub struct App {
     catalogs: Option<CatalogDialog>,
     /// The "Search index" dialog.
     spell: Option<SpellDialog>,
+    /// The "Settings" dialog (program updates).
+    settings: Option<SettingsDialog>,
+    update: ProgramUpdate,
+    /// This window's own executable, read at startup: after an update the file on disk is a new
+    /// one, and `current_exe()` would point at the deleted old one.
+    gui_bin: Option<std::path::PathBuf>,
     done: Vec<(String, bool, Instant)>,
     failures: Vec<String>,
     online: bool,
@@ -154,7 +205,7 @@ struct Location {
 }
 
 /// Developer aid: `KIT_GUI_SHOT=file.ppm` saves the window after a few seconds and quits;
-/// `KIT_GUI_TAB=downloads|installed|updates|services|wizard|location|archive|catalogs|spell` picks the page.
+/// `KIT_GUI_TAB=downloads|installed|updates|services|wizard|location|archive|catalogs|spell|settings` picks the page.
 struct Snapshot {
     path: std::path::PathBuf,
     frames: u32,
@@ -180,6 +231,9 @@ impl App {
             archive: None,
             catalogs: None,
             spell: None,
+            settings: None,
+            update: ProgramUpdate::default(),
+            gui_bin: std::env::current_exe().ok(),
             done: Vec::new(),
             failures: Vec::new(),
             online: true,
@@ -206,6 +260,9 @@ impl App {
             Ok("spell") => Tab::Search,
             _ => Tab::Library,
         };
+        if std::env::var("KIT_GUI_TAB").as_deref() == Ok("settings") {
+            app.settings = Some(SettingsDialog { note: None });
+        }
         if app.tab == Tab::Search {
             app.open_spell(&cc.egui_ctx);
         }
@@ -273,6 +330,46 @@ impl App {
         let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::CatalogDone(backend::catalog_action(&cfg, &args)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_update_check(&mut self, ctx: &egui::Context) {
+        if self.update.checking || self.update.installing {
+            return;
+        }
+        self.update.checking = true;
+        self.update.last_check = Some(Instant::now());
+        let epoch = self.update.epoch;
+        let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateReport(epoch, backend::update_report(&cfg)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs `kit self-update <args>` off the UI thread; `install` answers as `Msg::UpdateInstalled`,
+    /// `channel` as `Msg::UpdateChannel`.
+    fn run_update(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        let install = args.first().map(String::as_str) == Some("install");
+        let read = args.as_slice() == ["channel"];
+        if install {
+            self.update.installing = true;
+            self.update.error = None;
+        }
+        if let Some(d) = &mut self.settings {
+            d.note = None;
+        }
+        let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = backend::update_action(&cfg, &args);
+            let _ = tx.send(if install {
+                Msg::UpdateInstalled(r)
+            } else if read {
+                Msg::UpdateChannelRead(r)
+            } else {
+                Msg::UpdateChannel(r)
+            });
             ctx.request_repaint();
         });
     }
@@ -439,6 +536,80 @@ impl App {
                     }
                     self.spawn_spell_rows(ctx);
                 }
+                Msg::UpdateReport(epoch, r) => {
+                    self.update.checking = false;
+                    let stale = epoch != self.update.epoch;
+                    if stale || self.update.recheck {
+                        self.update.recheck = false;
+                        self.spawn_update_check(ctx);
+                    }
+                    if stale {
+                        continue;
+                    }
+                    match r {
+                        Ok(report) => {
+                            let newer = |r: &Option<crate::selfupdate::Report>| {
+                                r.as_ref()
+                                    .and_then(|r| r.update.as_ref())
+                                    .map(|u| u.version.clone())
+                            };
+                            if newer(&self.update.report) != newer(&Some(report.clone())) {
+                                self.update.dismissed = false;
+                            }
+                            self.update.error = None;
+                            self.update.report = Some(report);
+                        }
+                        Err(e) => self.update.error = Some(e),
+                    }
+                }
+                Msg::UpdateInstalled(r) => {
+                    self.update.installing = false;
+                    match r {
+                        Ok(text) => {
+                            let version = text
+                                .lines()
+                                .last()
+                                .and_then(|l| l.strip_prefix("updated to "))
+                                .and_then(|l| l.split(';').next())
+                                .unwrap_or("the new version");
+                            if text.lines().last().is_some_and(|l| l.starts_with("updated to ")) {
+                                self.update.installed = Some(version.to_string());
+                                self.update.dismissed = false;
+                            } else {
+                                // Already current: nothing was replaced, only refresh the report.
+                                self.spawn_update_check(ctx);
+                            }
+                        }
+                        Err(e) => self.update.error = Some(e),
+                    }
+                }
+                Msg::UpdateChannel(r) => {
+                    // Checks started before the setting was saved may have used the old channel.
+                    self.update.epoch += 1;
+                    match r {
+                        Ok(_) => self.update.error = None,
+                        Err(e) => {
+                            self.run_update(ctx, vec!["channel".into()]); // show what is saved
+                            if let Some(d) = &mut self.settings {
+                                d.note = Some((true, e));
+                            }
+                        }
+                    }
+                    if self.update.checking {
+                        self.update.recheck = true;
+                    } else {
+                        self.spawn_update_check(ctx);
+                    }
+                }
+                Msg::UpdateChannelRead(r) => {
+                    if let Ok(name) = r {
+                        self.update.channel = Some(if name.trim() == "beta" {
+                            crate::selfupdate::Channel::Beta
+                        } else {
+                            crate::selfupdate::Channel::Stable
+                        });
+                    }
+                }
                 Msg::Restarted(unit) => {
                     self.restarting.remove(&unit);
                     self.spawn_active(ctx);
@@ -529,6 +700,36 @@ impl App {
                     note: None,
                 });
                 self.spawn_catalog_rows(ctx);
+            }
+            Act::Settings => {
+                self.settings = Some(SettingsDialog { note: None });
+                self.run_update(ctx, vec!["channel".into()]);
+                if self.update.report.is_none() && self.online {
+                    self.spawn_update_check(ctx);
+                }
+            }
+            Act::DismissUpdate => self.update.dismissed = true,
+            Act::CheckProgramUpdate => self.spawn_update_check(ctx),
+            Act::InstallProgramUpdate => self.run_update(ctx, vec!["install".into()]),
+            Act::SetBeta(on) => {
+                // Shown at once; the setting is saved by `kit self-update channel`.
+                self.update.channel = Some(if on {
+                    crate::selfupdate::Channel::Beta
+                } else {
+                    crate::selfupdate::Channel::Stable
+                });
+                self.update.epoch += 1;
+                self.run_update(
+                    ctx,
+                    vec!["channel".into(), if on { "beta" } else { "stable" }.into()],
+                );
+            }
+            Act::RestartApp => {
+                if let Some(bin) = &self.gui_bin
+                    && std::process::Command::new(bin).spawn().is_ok()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
             Act::ArchiveWebsite => {
                 self.archive = Some(ArchiveDialog {
@@ -746,7 +947,17 @@ impl eframe::App for App {
         }
         let mut acts: Vec<Act> = Vec::new();
 
+        if self.online
+            && self.update.installed.is_none()
+            && self
+                .update
+                .last_check
+                .is_none_or(|t| t.elapsed() > UPDATE_CHECK_EVERY)
+        {
+            self.spawn_update_check(&ctx);
+        }
         self.header(ui, &mut acts);
+        self.update_banner(ui, &mut acts);
         self.sidebar(ui, &mut acts);
         if self.tab == Tab::Library && self.ws.is_some() {
             self.footer(ui, &mut acts);
@@ -777,6 +988,7 @@ impl eframe::App for App {
         self.location(&ctx);
         self.archive_dialog(&ctx);
         self.catalog_dialog(&ctx);
+        self.settings_dialog(&ctx, &mut acts);
         self.take_snapshot(&ctx);
         for a in acts {
             self.act(&ctx, a);
@@ -1179,6 +1391,31 @@ impl App {
                     .clicked()
                 {
                     acts.push(Act::Catalogs);
+                }
+
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, N200);
+                }
+                ui.painter().text(
+                    rect.left_center() + vec2(10.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    "Settings\u{2026}",
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+                if self.update.report.as_ref().is_some_and(|r| r.update.is_some())
+                    || self.update.installed.is_some()
+                {
+                    ui.painter()
+                        .circle_filled(rect.right_center() - vec2(14.0, 0.0), 4.0, ACCENT);
+                }
+                if resp
+                    .on_hover_text("Program updates and beta versions")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    acts.push(Act::Settings);
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -2395,6 +2632,175 @@ impl App {
         }
         if close {
             self.archive = None;
+        }
+    }
+
+    /// A strip under the header: a newer kit exists (with install button), or one was installed and
+    /// needs a restart. Closing it hides it until the next newer version.
+    fn update_banner(&self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let u = &self.update;
+        let offered = u.report.as_ref().and_then(|r| r.update.as_ref());
+        if u.dismissed || (offered.is_none() && u.installed.is_none()) {
+            return;
+        }
+        egui::Panel::top("update-banner")
+            .exact_size(40.0)
+            .frame(Frame::new().fill(A100).inner_margin(Margin::symmetric(16, 0)))
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                ui.painter()
+                    .hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, DIVIDER));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(v) = &u.installed {
+                        ui.label(theme::small(
+                            format!("Blackout Kit {v} is installed. Restart the window to use it."),
+                            A800,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let idle = self.runner.jobs.is_empty();
+                            if button(ui, "Restart now", BtnKind::Primary, idle) {
+                                acts.push(Act::RestartApp);
+                            }
+                            if !idle {
+                                ui.label(theme::small(
+                                    "Downloads are running; restart when they are done",
+                                    A700,
+                                ));
+                            }
+                        });
+                    } else if let Some(up) = offered {
+                        let kind = if up.prerelease { " (beta)" } else { "" };
+                        ui.label(theme::small(
+                            format!(
+                                "Blackout Kit {}{kind} is available (you have {}).",
+                                up.version, VERSION_NOW
+                            ),
+                            A800,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, "Not now", BtnKind::Ghost, !u.installing) {
+                                acts.push(Act::DismissUpdate);
+                            }
+                            let label = if u.installing {
+                                "Installing\u{2026}"
+                            } else {
+                                "Install update"
+                            };
+                            if button(ui, label, BtnKind::Primary, !u.installing) {
+                                acts.push(Act::InstallProgramUpdate);
+                            }
+                            if button(ui, "What\u{2019}s new", BtnKind::Ghost, true) {
+                                acts.push(Act::Open(up.url.clone()));
+                            }
+                            if let Some(e) = &u.error {
+                                ui.label(theme::small(e.clone(), Color32::from_rgb(0xa8, 0x32, 0x2d)));
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    /// Program updates: the version in use, the beta switch, a manual check, the install button.
+    /// The work is `kit self-update ...`.
+    fn settings_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(d) = &self.settings else {
+            return;
+        };
+        let u = &self.update;
+        let beta = u.channel == Some(crate::selfupdate::Channel::Beta);
+        let mut close = false;
+        #[allow(deprecated)]
+        let modal = Modal::new(egui::Id::new("settings"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(0x2d, 0x2b, 0x2b, 82))
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .stroke(Stroke::new(1.0, N500))
+                    .corner_radius(CornerRadius::same(12)),
+            );
+        modal.show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(theme::heading("Settings", 16.0));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::small("Program updates", N800));
+                    ui.label(theme::small(format!("Blackout Kit {VERSION_NOW}"), TEXT));
+                    let mut on = beta;
+                    if ui
+                        .checkbox(&mut on, RichText::new("Also offer beta versions (GitHub pre-releases)").size(13.0))
+                        .changed()
+                    {
+                        acts.push(Act::SetBeta(on));
+                    }
+                    ui.label(theme::small(
+                        "Beta versions are for testing and can be broken. Switching beta off does not go back to an \
+                         older version; the next final release replaces a beta.",
+                        N700,
+                    ));
+                    let status = if u.installing {
+                        "Installing\u{2026}".to_string()
+                    } else if u.checking {
+                        "Looking for updates\u{2026}".to_string()
+                    } else if let Some(v) = &u.installed {
+                        format!("{v} is installed. Restart the window to use it.")
+                    } else if let Some(e) = &u.error {
+                        e.clone()
+                    } else {
+                        match u.report.as_ref().map(|r| &r.update) {
+                            Some(Some(up)) => format!(
+                                "{} is available ({}).",
+                                up.version,
+                                if up.prerelease { "beta" } else { "stable" }
+                            ),
+                            Some(None) => "Up to date.".to_string(),
+                            None if !self.online => "Offline: updates are checked when the network is back.".into(),
+                            None => String::new(),
+                        }
+                    };
+                    let color = if u.error.is_some() && !u.installing && !u.checking {
+                        Color32::from_rgb(0xa8, 0x32, 0x2d)
+                    } else {
+                        N700
+                    };
+                    ui.label(theme::small(status, color));
+                    if let Some((_, text)) = &d.note {
+                        ui.label(theme::small(text.clone(), Color32::from_rgb(0xa8, 0x32, 0x2d)));
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    let busy = u.checking || u.installing;
+                    if u.installed.is_some() {
+                        if button(ui, "Restart now", BtnKind::Primary, self.runner.jobs.is_empty()) {
+                            acts.push(Act::RestartApp);
+                        }
+                    } else if let Some(up) = u.report.as_ref().and_then(|r| r.update.as_ref())
+                        && button(ui, &format!("Install {}", up.version), BtnKind::Primary, !busy)
+                    {
+                        acts.push(Act::InstallProgramUpdate);
+                    }
+                    if button(ui, "Check now", BtnKind::Secondary, !busy && self.online) {
+                        acts.push(Act::CheckProgramUpdate);
+                    }
+                    if button(ui, "Close", BtnKind::Ghost, true) {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        });
+        if close {
+            self.settings = None;
         }
     }
 

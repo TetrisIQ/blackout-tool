@@ -1,0 +1,54 @@
+name: Release
+
+# Publishing a GitHub release builds `kit` and `kit-gui` and attaches them to it. A release marked
+# "pre-release" is a beta: `kit self-update` offers it only to people who switched beta on.
+# See docs/releasing.md.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # An older glibc than ubuntu-latest, so the binaries also start on older laptops.
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      PRERELEASE: ${{ github.event.release.prerelease }}
+    steps:
+      - name: Tag and pre-release flag must agree
+        run: |
+          # v1.2.3 is a release, v1.2.3-beta.1 a pre-release. A mismatch would let the version order
+          # and the channel disagree, so nothing is built (and without files nothing is offered).
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N"; exit 1
+          fi
+          suffix=false; [[ "$TAG" == *-* ]] && suffix=true
+          if [ "$suffix" != "$PRERELEASE" ]; then
+            echo "::error::tag '$TAG' and the pre-release flag ($PRERELEASE) disagree: a tag with a -suffix must be a pre-release, any other must not"; exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: make test
+      - name: Build
+        # KIT_RELEASE_VERSION is the version `kit --version` and the updater report (no commit needed to bump it).
+        run: KIT_RELEASE_VERSION="${TAG#v}" make build-gui
+      - name: Package
+        run: |
+          version="${TAG#v}"
+          name="kit-${version}-$(uname -m)-linux.tar.gz"
+          test "$(target/release/kit --version)" = "kit $version"
+          mkdir dist
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \
+            -C target/release -cf - kit kit-gui | gzip -n -9 > "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+          # The archive must unpack to a kit that reports this version.
+          mkdir check && tar -xzf "dist/$name" -C check
+          test "$(check/kit --version)" = "kit $version"
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber

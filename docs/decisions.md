@@ -333,3 +333,16 @@ Download to a work folder, verify, unpack (regular files only, any `..`/absolute
 
 ## R5. Where things live and the window
 Catalogs sit in `<data>/catalogs/<name>/` (moved along by `kit data-dir set --move`). The location of catalogs follows `KIT_DATA_DIR` or the saved place, not another command's `--data-dir`. The window has a **Catalogs…** dialog (sidebar) instead of a tab; it runs `kit catalog ...` as child processes.
+
+---
+
+# Program updates and releases (implemented)
+
+## U1. Releases are GitHub releases; the tag is the version
+`release.yml` runs when a release is published, builds `kit` and `kit-gui` and attaches `kit-<version>-<arch>-linux.tar.gz` and its `.sha256`. The version comes from the tag (`KIT_RELEASE_VERSION` at build time), so a release needs no commit. Process: `docs/releasing.md`.
+
+## U2. Two channels, decided by GitHub's pre-release flag
+Stable offers releases that are not pre-releases; beta offers all. Tags follow semver (`v0.3.0`, `v0.3.0-beta.1`); the workflow rejects a tag whose `-suffix` disagrees with the flag, and the client trusts the flag for the channel and the tag for the order. Never a downgrade; the final release is newer than its betas. The setting is `<config>/kit/settings.json` and is changed with `kit self-update channel`, in the window under **Settings…**.
+
+## U3. Same safety rules as the catalogs
+List via the GitHub API (uncached `Env.probe`), archive checked against the `.sha256` of the same release, only `kit` and `kit-gui` unpacked, the new `kit --version` must report the release's version, then each file is renamed over the old one (staging folder in the same directory). Failure before the first rename changes nothing. No silent installs: the window checks (at start and every 6 hours while open) and shows a banner; installing is a click or `kit self-update install`. A folder that cannot be written is refused with the reason (package manager). Signatures: Phase 12.
