@@ -285,16 +285,49 @@ pub fn find_update(
     Ok(best.map(|(_, u)| u))
 }
 
-/// Asks GitHub for the release list and returns the update for `current`, if any.
+/// Accepts `https://` URLs, and plain `http://` only for a loopback host (tests, local mirrors).
+/// URLs with user info (`http://127.0.0.1:80@evil.example/`) are refused: the text before `@`
+/// would pass for a loopback host while the request goes elsewhere.
+pub fn require_secure_url(url: &str) -> Result<()> {
+    let authority = |rest: &str| rest.split(['/', '?', '#']).next().unwrap_or_default().to_string();
+    if let Some(rest) = url.strip_prefix("https://") {
+        if authority(rest).contains('@') {
+            bail!("the URL {url:?} must not contain user info");
+        }
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let auth = authority(rest);
+        if auth.contains('@') {
+            bail!("the URL {url:?} must not contain user info");
+        }
+        let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|h| {
+            auth.strip_prefix(h)
+                .is_some_and(|r| r.is_empty() || r.starts_with(':'))
+        });
+        if local {
+            return Ok(());
+        }
+    }
+    bail!("the URL {url:?} must be https://");
+}
+
+/// Asks GitHub for the release list and returns the update for `current`, if any. The download
+/// URLs of the update are checked here, before anything is downloaded.
 pub fn check(http: &dyn Http, api_url: &str, current: &str, channel: Channel) -> Result<Report> {
     let cur = Version::parse(current)?;
     let json = http
         .get(api_url)
         .map_err(|e| anyhow::anyhow!("cannot ask GitHub for releases: {e}"))?;
+    let update = find_update(&json, &cur, channel, arch())?;
+    if let Some(u) = &update {
+        require_secure_url(&u.asset_url).context("the release file")?;
+        require_secure_url(&u.sha256_url).context("the release checksum")?;
+    }
     Ok(Report {
         current: current.to_string(),
         channel,
-        update: find_update(&json, &cur, channel, arch())?,
+        update,
     })
 }
 
@@ -369,6 +402,8 @@ pub fn install(
     exe: &Path,
     runner: &dyn CommandRunner,
 ) -> Result<Installed> {
+    require_secure_url(&update.asset_url).context("the release file")?;
+    require_secure_url(&update.sha256_url).context("the release checksum")?;
     let dir = exe.parent().context("the kit executable has no folder")?;
     let stage = Staging(dir.join(format!(".kit-update-{}", std::process::id())));
     fs::create_dir_all(&stage.0).with_context(|| {
@@ -562,6 +597,28 @@ mod tests {
             None
         );
         assert!(find_update("not json", &v("0.2.0"), Channel::Stable, "x86_64").is_err());
+    }
+
+    #[test]
+    fn plain_http_only_for_a_real_loopback_host() {
+        for ok in [
+            "https://api.github.com/x",
+            "http://127.0.0.1:8080/r",
+            "http://localhost/r",
+            "http://[::1]:1/r",
+        ] {
+            assert!(require_secure_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://example.com/r",
+            "http://127.0.0.1:80@evil.example/r",
+            "http://localhost@evil.example/",
+            "http://127.0.0.1.evil.example/r",
+            "https://user:pw@example.com/r",
+            "ftp://x/",
+        ] {
+            assert!(require_secure_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

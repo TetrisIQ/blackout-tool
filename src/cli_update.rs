@@ -44,12 +44,7 @@ fn api_url(args: &SelfUpdateArgs) -> Result<String> {
         .clone()
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| selfupdate::DEFAULT_API.into());
-    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|p| url.strip_prefix(p).is_some_and(|r| r.starts_with([':', '/'])));
-    if !url.starts_with("https://") && !local {
-        bail!("the release list {url:?} must be https://");
-    }
+    selfupdate::require_secure_url(&url)?;
     Ok(url)
 }
 
@@ -59,6 +54,17 @@ pub fn self_update_cmd(
     offline: bool,
     out: &mut dyn Write,
 ) -> Result<Outcome> {
+    // An explicit channel change must work even when the saved settings are unreadable, so the
+    // saved channel is loaded only by the actions that need it.
+    if let Some(SelfUpdateAction::Channel { channel: Some(c) }) = &args.action {
+        let c = match c {
+            ChannelArg::Stable => Channel::Stable,
+            ChannelArg::Beta => Channel::Beta,
+        };
+        selfupdate::save_channel(&env.config_dir, c)?;
+        writeln!(out, "channel: {}", c.name())?;
+        return Ok(Outcome::Ok);
+    }
     let channel = selfupdate::load_channel(&env.config_dir)?;
     match args
         .action
@@ -126,14 +132,7 @@ pub fn self_update_cmd(
             writeln!(out, "updated to {}; restart kit-gui to use it", done.version)?;
         }
         SelfUpdateAction::Channel { channel: None } => writeln!(out, "{}", channel.name())?,
-        SelfUpdateAction::Channel { channel: Some(c) } => {
-            let c = match c {
-                ChannelArg::Stable => Channel::Stable,
-                ChannelArg::Beta => Channel::Beta,
-            };
-            selfupdate::save_channel(&env.config_dir, c)?;
-            writeln!(out, "channel: {}", c.name())?;
-        }
+        SelfUpdateAction::Channel { channel: Some(_) } => unreachable!("handled above"),
     }
     Ok(Outcome::Ok)
 }

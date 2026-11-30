@@ -49,11 +49,14 @@ enum Msg {
     /// A `kit spell` action finished: what it printed, or why it failed.
     SpellDone(Result<String, String>),
     /// `kit self-update check` finished.
-    UpdateReport(Result<crate::selfupdate::Report, String>),
+    /// The first field is the channel epoch the check started in (see `ProgramUpdate::epoch`).
+    UpdateReport(u64, Result<crate::selfupdate::Report, String>),
     /// `kit self-update install` finished: what it printed (the new version is in the last line), or why it failed.
     UpdateInstalled(Result<String, String>),
     /// `kit self-update channel ...` finished.
     UpdateChannel(Result<String, String>),
+    /// `kit self-update channel` (no argument) finished: the saved channel's name.
+    UpdateChannelRead(Result<String, String>),
 }
 
 struct Wiz {
@@ -112,6 +115,13 @@ struct ProgramUpdate {
     last_check: Option<Instant>,
     /// The banner was closed for the version in `report`.
     dismissed: bool,
+    /// The saved channel (what `kit self-update channel` prints); `None` until read.
+    channel: Option<crate::selfupdate::Channel>,
+    /// Bumped whenever the channel is chosen or its saving finishes; a report started in an
+    /// earlier generation belongs to another channel and is dropped.
+    epoch: u64,
+    /// A channel change finished while a check was running: check again when it ends.
+    recheck: bool,
 }
 
 struct SettingsDialog {
@@ -330,9 +340,10 @@ impl App {
         }
         self.update.checking = true;
         self.update.last_check = Some(Instant::now());
+        let epoch = self.update.epoch;
         let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::UpdateReport(backend::update_report(&cfg)));
+            let _ = tx.send(Msg::UpdateReport(epoch, backend::update_report(&cfg)));
             ctx.request_repaint();
         });
     }
@@ -341,6 +352,7 @@ impl App {
     /// `channel` as `Msg::UpdateChannel`.
     fn run_update(&mut self, ctx: &egui::Context, args: Vec<String>) {
         let install = args.first().map(String::as_str) == Some("install");
+        let read = args.as_slice() == ["channel"];
         if install {
             self.update.installing = true;
             self.update.error = None;
@@ -353,6 +365,8 @@ impl App {
             let r = backend::update_action(&cfg, &args);
             let _ = tx.send(if install {
                 Msg::UpdateInstalled(r)
+            } else if read {
+                Msg::UpdateChannelRead(r)
             } else {
                 Msg::UpdateChannel(r)
             });
@@ -522,8 +536,16 @@ impl App {
                     }
                     self.spawn_spell_rows(ctx);
                 }
-                Msg::UpdateReport(r) => {
+                Msg::UpdateReport(epoch, r) => {
                     self.update.checking = false;
+                    let stale = epoch != self.update.epoch;
+                    if stale || self.update.recheck {
+                        self.update.recheck = false;
+                        self.spawn_update_check(ctx);
+                    }
+                    if stale {
+                        continue;
+                    }
                     match r {
                         Ok(report) => {
                             let newer = |r: &Option<crate::selfupdate::Report>| {
@@ -550,23 +572,44 @@ impl App {
                                 .and_then(|l| l.strip_prefix("updated to "))
                                 .and_then(|l| l.split(';').next())
                                 .unwrap_or("the new version");
-                            self.update.installed = Some(version.to_string());
-                            self.update.dismissed = false;
+                            if text.lines().last().is_some_and(|l| l.starts_with("updated to ")) {
+                                self.update.installed = Some(version.to_string());
+                                self.update.dismissed = false;
+                            } else {
+                                // Already current: nothing was replaced, only refresh the report.
+                                self.spawn_update_check(ctx);
+                            }
                         }
                         Err(e) => self.update.error = Some(e),
                     }
                 }
-                Msg::UpdateChannel(r) => match r {
-                    Ok(_) => {
-                        self.update.error = None;
-                        self.spawn_update_check(ctx);
-                    }
-                    Err(e) => {
-                        if let Some(d) = &mut self.settings {
-                            d.note = Some((true, e));
+                Msg::UpdateChannel(r) => {
+                    // Checks started before the setting was saved may have used the old channel.
+                    self.update.epoch += 1;
+                    match r {
+                        Ok(_) => self.update.error = None,
+                        Err(e) => {
+                            self.run_update(ctx, vec!["channel".into()]); // show what is saved
+                            if let Some(d) = &mut self.settings {
+                                d.note = Some((true, e));
+                            }
                         }
                     }
-                },
+                    if self.update.checking {
+                        self.update.recheck = true;
+                    } else {
+                        self.spawn_update_check(ctx);
+                    }
+                }
+                Msg::UpdateChannelRead(r) => {
+                    if let Ok(name) = r {
+                        self.update.channel = Some(if name.trim() == "beta" {
+                            crate::selfupdate::Channel::Beta
+                        } else {
+                            crate::selfupdate::Channel::Stable
+                        });
+                    }
+                }
                 Msg::Restarted(unit) => {
                     self.restarting.remove(&unit);
                     self.spawn_active(ctx);
@@ -660,6 +703,7 @@ impl App {
             }
             Act::Settings => {
                 self.settings = Some(SettingsDialog { note: None });
+                self.run_update(ctx, vec!["channel".into()]);
                 if self.update.report.is_none() && self.online {
                     self.spawn_update_check(ctx);
                 }
@@ -669,13 +713,12 @@ impl App {
             Act::InstallProgramUpdate => self.run_update(ctx, vec!["install".into()]),
             Act::SetBeta(on) => {
                 // Shown at once; the setting is saved by `kit self-update channel`.
-                if let Some(r) = &mut self.update.report {
-                    r.channel = if on {
-                        crate::selfupdate::Channel::Beta
-                    } else {
-                        crate::selfupdate::Channel::Stable
-                    };
-                }
+                self.update.channel = Some(if on {
+                    crate::selfupdate::Channel::Beta
+                } else {
+                    crate::selfupdate::Channel::Stable
+                });
+                self.update.epoch += 1;
                 self.run_update(
                     ctx,
                     vec!["channel".into(), if on { "beta" } else { "stable" }.into()],
@@ -2665,10 +2708,7 @@ impl App {
             return;
         };
         let u = &self.update;
-        let beta = u
-            .report
-            .as_ref()
-            .is_some_and(|r| r.channel == crate::selfupdate::Channel::Beta);
+        let beta = u.channel == Some(crate::selfupdate::Channel::Beta);
         let mut close = false;
         #[allow(deprecated)]
         let modal = Modal::new(egui::Id::new("settings"))
